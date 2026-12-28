@@ -9,6 +9,7 @@
 cublasHandle_t cb;
 bool skip_mul = false;   // true면 곱셈을 건너뛰고 덧셈 시간만 잼
 bool merge    = false;   // true면 두 단의 덧셈을 한 번에 합침
+bool small_W  = false;   // true면 합 S와 T를 7개씩만 만들고 자리를 다시 씀 (VRAM을 아낌)
 bool pad      = false;   // true면 A쪽 합(S)의 줄 간격을 2의 거듭제곱으로 늘림
 
 // S의 줄 간격. cuBLAS는 A의 간격이 2의 거듭제곱일 때 가장 빠름 (B와 C는 상관없음)
@@ -144,6 +145,50 @@ __global__ void make_40(const float* X, size_t ld, float* W, size_t lw, int h) {
     }
 }
 
+// 바깥 곱 p의 재료에 바깥 조각 u가 몇 배로 들어가는지 (seven_A, seven_B와 같은 식)
+__host__ __device__ constexpr int coef(bool is_A, int p, int u) {
+    return is_A ? (p == 0 ? (u == 0) : p == 1 ? (u == 1) : p == 2 ? (u < 2 ? 1 : -1)
+                 : p == 3 ? (u == 3) : p == 4 ? (u >= 2) : p == 5 ? (u >= 2) - (u == 0)
+                 :          (u == 0) - (u == 2))
+                : (p == 0 ? (u == 0) : p == 1 ? (u == 2) : p == 2 ? (u == 3)
+                 : p == 3 ? (u == 0 || u == 3 ? 1 : -1) : p == 4 ? (u == 1) - (u == 0)
+                 : p == 5 ? (u == 3) - (u == 1) + (u == 0) : (u == 3) - (u == 1));
+}
+
+// 바깥 곱 OUT 하나에 필요한 합 7개만 만들기. 원래 조각을 그대로 쓰는 것은 건너뜀
+template <bool IS_A, int OUT>
+__global__ void make_7(const float* X, size_t ld, float* W, size_t lw, int h) {
+    MY_SPOT(h);
+    const int mask = IS_A ? PLAIN_A : PLAIN_B;
+    size_t i = row * ld + col, o = row * lw + col, sq = h * lw;
+    float4 x[4], y[7];
+    #pragma unroll
+    for (int v = 0; v < 4; v++) {
+        x[v] = make_float4(0, 0, 0, 0);
+        #pragma unroll
+        for (int u = 0; u < 4; u++) {
+            const int c = coef(IS_A, OUT, u);
+            if (c > 0) x[v] = add(x[v], get(X, i + piece(u, v, ld, h)));
+            if (c < 0) x[v] = sub(x[v], get(X, i + piece(u, v, ld, h)));
+        }
+    }
+    if (IS_A) seven_A(x, y); else seven_B(x, y);
+    #pragma unroll
+    for (int q = 0; q < 7; q++)
+        if (!plain(mask, OUT, q)) put(W, o + q * sq, y[q]);
+}
+
+template <bool IS_A>
+void launch_7(int p, int blocks, const float* X, size_t ld, float* W, size_t lw, int h) {
+    if (p == 0) make_7<IS_A, 0><<<blocks, 256>>>(X, ld, W, lw, h);
+    if (p == 1) make_7<IS_A, 1><<<blocks, 256>>>(X, ld, W, lw, h);
+    if (p == 2) make_7<IS_A, 2><<<blocks, 256>>>(X, ld, W, lw, h);
+    if (p == 3) make_7<IS_A, 3><<<blocks, 256>>>(X, ld, W, lw, h);
+    if (p == 4) make_7<IS_A, 4><<<blocks, 256>>>(X, ld, W, lw, h);
+    if (p == 5) make_7<IS_A, 5><<<blocks, 256>>>(X, ld, W, lw, h);
+    if (p == 6) make_7<IS_A, 6><<<blocks, 256>>>(X, ld, W, lw, h);
+}
+
 __device__ __forceinline__ int c_place(int p) { return p == 6 ? 3 : p - 1; }
 
 // 바깥 곱 p에 속한 안쪽 곱 7개를 읽어서 네 조각으로 합치기
@@ -194,7 +239,8 @@ size_t work_size(size_t n, int level) {
     if (level == 0) return 0;
     if (merge && level % 2 == 0) {
         size_t h = n / 4;
-        return 40 * h * s_pitch(h) + 73 * h * h + work_size(h, level - 2);
+        size_t k = small_W ? 7 : 40;             // 한꺼번에 들고 있는 합의 수 (S와 T 각각)
+        return k * h * s_pitch(h) + (k + 33) * h * h + work_size(h, level - 2);
     }
     size_t h = n / 2;
     return 4 * h * s_pitch(h) + 7 * h * h + work_size(h, level - 1);
@@ -217,22 +263,30 @@ void mul(const float* A, size_t la, const float* B, size_t lb,
         size_t sq = (size_t)h * h;
         int blocks = (int)((sq / 4 + 255) / 256);
         size_t ls = s_pitch(h);                  // S의 줄 간격
-        float *S = W, *T = W + 40 * h * ls, *M = T + 40 * sq, *next = M + 33 * sq;
+        size_t k = small_W ? 7 : 40;
+        float *S = W, *T = W + k * h * ls, *M = T + k * sq, *next = M + 33 * sq;
 
-        make_40<true><<<blocks, 256>>>(A, la, S, ls, h);
-        make_40<false><<<blocks, 256>>>(B, lb, T, h, h);
+        if (!small_W) {
+            make_40<true><<<blocks, 256>>>(A, la, S, ls, h);
+            make_40<false><<<blocks, 256>>>(B, lb, T, h, h);
+        }
 
         const int qa[7] = {0, 1, 0, 3, 0, 0, 0}; // 그대로 쓰는 곱이 어느 조각인지
         const int qb[7] = {0, 2, 3, 0, 0, 0, 0};
         const int qc[7] = {0, 0, 1, 2, 0, 0, 3};
-        for (int p = 0; p < 7; p++)
+        for (int p = 0; p < 7; p++) {
+            if (small_W) {                       // 앞의 합 7개는 다 썼으니 덮어씀
+                launch_7<true>(p, blocks, A, la, S, ls, h);
+                launch_7<false>(p, blocks, B, lb, T, h, h);
+            }
             for (int q = 0; q < 7; q++) {
                 bool pa = plain(PLAIN_A, p, q), pb = plain(PLAIN_B, p, q), pc = plain(IN_C, p, q);
-                const float* X = pa ? A + piece(qa[p], qa[q], la, h) : S + slot(PLAIN_A, p, q) * h * ls;
-                const float* Y = pb ? B + piece(qb[p], qb[q], lb, h) : T + slot(PLAIN_B, p, q) * sq;
+                const float* X = pa ? A + piece(qa[p], qa[q], la, h) : S + (small_W ? q : slot(PLAIN_A, p, q)) * (h * ls);
+                const float* Y = pb ? B + piece(qb[p], qb[q], lb, h) : T + (small_W ? q : slot(PLAIN_B, p, q)) * sq;
                 float*       Z = pc ? C + piece(qc[p], qc[q], lc, h) : M + slot(IN_C, p, q) * sq;
                 mul(X, pa ? la : ls, Y, pb ? lb : h, Z, pc ? lc : h, h, level - 2, next);
             }
+        }
 
         make_C16<<<blocks, 256>>>(C, lc, M, h);
         return;
@@ -292,14 +346,13 @@ double timed(const float* A, size_t la, const float* B, float* C, int n, int lev
 }
 
 void test(int n, int repeat) {
-    struct Case { const char* name; int level; bool merge, pad; };
+    struct Case { const char* name; int level; bool merge, pad, small_W; };
     const Case cases[] = {
-        {"1-level",            1, false, false},
-        {"1-level pad",        1, false, true},
-        {"2-level merged",     2, true,  false},
-        {"2-level merged pad", 2, true,  true},
-        {"3-level merged",     3, true,  false},
-        {"3-level merged pad", 3, true,  true},
+        {"1-level pad",        1, false, true, false},
+        {"2-level merged pad", 2, true,  true, false},
+        {"2-level small pad",  2, true,  true, true},   // S와 T를 7개씩만 만들기
+        {"3-level merged pad", 3, true,  true, false},
+        {"3-level small pad",  3, true,  true, true},
     };
     size_t cnt = (size_t)n * n, avail, total;
     cudaMemGetInfo(&avail, &total);
@@ -309,11 +362,11 @@ void test(int n, int repeat) {
     while (big < (size_t)n) big *= 2;
     size_t work = n * big;
     for (const Case& c : cases) {
-        merge = c.merge; pad = c.pad;
+        merge = c.merge; pad = c.pad; small_W = c.small_W;
         size_t w = work_size(n, c.level);
         if (w * 4.0 <= room && w > work) work = w;
     }
-    merge = pad = false;
+    merge = pad = small_W = false;
     printf("N = %d  (%.1f GB of %.1f GB free)\n", n, (4 * cnt + work) * 4 / 1e9, avail / 1e9);
     if (work * 4.0 > room) { printf("  not enough VRAM, skipped\n"); return; }
 
@@ -337,7 +390,7 @@ void test(int n, int repeat) {
         }
 
         for (const Case& c : cases) {
-            merge = c.merge; pad = c.pad;
+            merge = c.merge; pad = c.pad; small_W = c.small_W;
             size_t w = work_size(n, c.level);
             if (w > work) { printf("  %-18s skipped (needs %.1f GB more)\n", c.name, (w - work) * 4 / 1e9); continue; }
             cudaMemset(C, 0, cnt * 4);
@@ -356,7 +409,7 @@ void test(int n, int repeat) {
             printf("  %-18s %8.2f ms, %6.0f GFLOPS, %+5.1f%%, add %6.2f ms, extra %4.1f GB, diff %.1e, bad %d\n",
                    c.name, ms, 2.0 * n * n * n / ms / 1e6, (base / ms - 1) * 100, adds, w * 4 / 1e9, diff, r[1]);
         }
-        merge = pad = false;
+        merge = pad = small_W = false;
     } else {
         printf("  could not allocate VRAM, skipped\n");
         cudaGetLastError();
@@ -370,7 +423,7 @@ int main() {
     test(12288, 6);
     test(14336, 4);
     test(16384, 4);
-    test(20480, 2);
+    test(20480, 3);
     printf("%s\n", cudaGetErrorString(cudaGetLastError()));
     cublasDestroy(cb);
     return 0;
